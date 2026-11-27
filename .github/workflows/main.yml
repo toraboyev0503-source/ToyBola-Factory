@@ -1,364 +1,347 @@
-name: ToyBola Build + Firebase Deploy
+name: ToyBola RC Control and Release Evidence (MANUAL ONLY, NO DEPLOY)
 
 on:
   workflow_dispatch:
     inputs:
-      bootstrap_admin:
-        description: "Bir martalik bosh administratorni yaratish"
-        required: false
-        default: false
-        type: boolean
-      provision_user:
-        description: "Legacy/favqulodda pilot provision (odatda Admin menyudan yaratiladi)"
-        required: false
-        default: false
-        type: boolean
-      provision_name:
-        description: "Pilot foydalanuvchi ismi"
-        required: false
-        default: ""
+      expected_source_sha256:
+        description: "SHA-256 of the final source ZIP (from its published manifest)"
         type: string
-      provision_role:
-        description: "Pilot foydalanuvchi roli"
-        required: false
-        default: "BRIGADIR"
-        type: choice
-        options:
-          - BRIGADIR
-          - QUALITY
-          - TP_NACHALNIK
-          - TP_PLAN
-          - TP_BRIGADIR
-          - TP_SERYO
-          - TP_QABUL
-          - TP_QUALITY
-          - RAHBAR
-          - ADMIN
-      provision_brigades:
-        description: "Brigada ID lar (vergul bilan)"
-        required: false
-        default: ""
-        type: string
-      provision_all_brigades:
-        description: "Barcha brigadalarga ruxsat"
-        required: false
-        default: false
+        required: true
+      strict_dependencies:
+        description: 'Require previously reviewed wrapper, Gradle locks/verification and npm lock'
         type: boolean
-  push:
-    branches: [ "main", "master" ]
+        default: false
+      optimize_release:
+        description: 'Try R8 + resource shrinking (control build only)'
+        type: boolean
+        default: true
+      full_runtime_checks:
+        description: 'Real Android emulator and Firebase emulator load checks; mandatory for release review'
+        type: boolean
+        default: true
+      benchmark_compile:
+        description: 'Resolve and compile isolated benchmark test modules (not real-device measurements)'
+        type: boolean
+        default: false
+      review_release:
+        description: 'Check external, independently reviewed evidence bundle (never deploy)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
+concurrency:
+  group: toybola-rc-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TOYBOLA_VERSION: '1.0.0-rc.2'
+  SOURCE_ZIP: ToyBola_Factory_Source_1.0.0-rc.2.zip
+  SOURCE_ROOT: ToyBola_Factory_Source_1.0.0-rc.2
+  STRICT_DEPENDENCIES: ${{ inputs.strict_dependencies == true && 'true' || 'false' }}
+  OPTIMIZE_RELEASE: ${{ inputs.optimize_release == true && 'true' || 'false' }}
+
 jobs:
-  android:
-    name: Android test, lint, APK
+  prepare:
+    if: github.event_name == 'workflow_dispatch'
+    name: Validate exact source and requirements
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-
+    timeout-minutes: 10
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select exact archive, validate and hash
+        shell: bash
+        env:
+          EXPECTED_SOURCE_SHA256: ${{ inputs.expected_source_sha256 }}
+        run: |
+          set -euo pipefail
+          # No "latest ZIP" guessing. The only allowed archive is the exact version above.
+          test -f "$SOURCE_ZIP"
+          [[ "$EXPECTED_SOURCE_SHA256" =~ ^[a-fA-F0-9]{64}$ ]]
+          printf "%s  %s\n" "${EXPECTED_SOURCE_SHA256,,}" "$SOURCE_ZIP" | sha256sum -c -
+          python3 - <<'PY'
+          import os, zipfile, stat
+          from pathlib import PurePosixPath
+          archive=os.environ['SOURCE_ZIP']; root=os.environ['SOURCE_ROOT']
+          with zipfile.ZipFile(archive) as z:
+              infos=z.infolist(); seen=set()
+              assert len(infos)<=10000 and sum(x.file_size for x in infos)<=512*1024*1024
+              for x in infos:
+                  p=PurePosixPath(x.filename)
+                  assert p.parts and p.parts[0]==root and not p.is_absolute() and '..' not in p.parts
+                  assert '\\' not in x.filename and ':' not in x.filename and p not in seen
+                  kind = stat.S_IFMT(x.external_attr >> 16)
+                  assert kind in (0, stat.S_IFREG, stat.S_IFDIR)
+                  seen.add(p)
+              assert z.testzip() is None
+              z.extractall('source')
+          PY
+          cmp .github/workflows/main.yml "source/$SOURCE_ROOT/.github/workflows/main.yml"
+          test "$(sed -n 's/^versionName=//p' "source/$SOURCE_ROOT/version.properties")" = "$TOYBOLA_VERSION"
+          python3 "source/$SOURCE_ROOT/ci/verify_release_inputs.py"
+          python3 -m unittest discover -s "source/$SOURCE_ROOT/ci" -p 'test_*.py' -v
+          if [[ "$STRICT_DEPENDENCIES" == true ]]; then
+            python3 "source/$SOURCE_ROOT/ci/verify_release_inputs.py" --strict
+          fi
+          python3 "source/$SOURCE_ROOT/ci/test_local_sql.py" --stress
+          mkdir -p control-source
+          cp "$SOURCE_ZIP" control-source/
+          (cd control-source && sha256sum "$SOURCE_ZIP" > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exact-source-${{ env.TOYBOLA_VERSION }}
+          path: control-source/
+          if-no-files-found: error
+          retention-days: 7
 
-      - name: Set up Java 17
-        uses: actions/setup-java@v4
+  android:
+    name: Android Unit Test, lint, control APKs
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: exact-source-${{ env.TOYBOLA_VERSION }}
+          path: incoming
+      - name: Extract verified source
+        run: |
+          set -euo pipefail
+          (cd incoming && sha256sum -c SHA256SUMS.txt)
+          unzip -q "incoming/$SOURCE_ZIP"
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
         with:
-          accept-android-sdk-licenses: "true"
-          log-accepted-android-sdk-licenses: "false"
-          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
-
-      - name: Set up Gradle 9.5.0
-        uses: gradle/actions/setup-gradle@v4
+          accept-android-sdk-licenses: 'true'
+          log-accepted-android-sdk-licenses: 'false'
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+      - name: Read tool versions
+        id: versions
+        working-directory: ${{ env.SOURCE_ROOT }}
+        run: echo "gradle=$(sed -n 's/^gradleVersion=//p' version.properties)" >> "$GITHUB_OUTPUT"
+      - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: "9.5.0"
-
-      - name: Locate Android project
-        id: project
+          gradle-version: ${{ steps.versions.outputs.gradle }}
+          cache-read-only: true
+      - uses: gradle/actions/wrapper-validation@v4
+      - name: Bootstrap or use Gradle wrapper
+        working-directory: ${{ env.SOURCE_ROOT }}
+        run: |
+          set -euo pipefail
+          if [[ "$STRICT_DEPENDENCIES" == true ]]; then python3 ci/verify_release_inputs.py --strict; fi
+          bash ci/bootstrap-gradle.sh
+      - uses: gradle/actions/wrapper-validation@v4
+      - name: Build Android control variants and run tests
+        working-directory: ${{ env.SOURCE_ROOT }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ -f settings.gradle.kts ]; then
-            echo "dir=$PWD" >> "$GITHUB_OUTPUT"
-            exit 0
+          mkdir -p .ci-out
+          args=()
+          if [[ "$STRICT_DEPENDENCIES" == true ]]; then
+            python3 ci/verify_release_inputs.py --strict
+            args+=( -PtoybolaStrictDependencies=true --dependency-verification strict )
+          else
+            # Bootstrap only. Generated locks/checksums need human review, not trust-on-first-use for Production.
+            args+=( --write-locks --write-verification-metadata sha256 )
           fi
-
-          ZIP_FILE=$(find . -maxdepth 3 -type f -name 'ToyBola_Factory_Source_*.zip' | sort -V | tail -n 1)
-          if [ -z "${ZIP_FILE:-}" ]; then
-            echo "Android source ZIP not found." >&2
-            exit 1
-          fi
-
-          unzip -t "$ZIP_FILE" >/dev/null
-          rm -rf _android_source
-          mkdir -p _android_source
-          unzip -q "$ZIP_FILE" -d _android_source
-
-          SETTINGS=$(find _android_source -type f -name settings.gradle.kts | head -n 1)
-          if [ -z "${SETTINGS:-}" ]; then
-            echo "settings.gradle.kts not found inside source ZIP." >&2
-            exit 1
-          fi
-          echo "dir=$(dirname "$SETTINGS")" >> "$GITHUB_OUTPUT"
-
-      - name: Generate Gradle wrapper
-        working-directory: ${{ steps.project.outputs.dir }}
+          ./gradlew --version | tee .ci-out/gradle-version.txt
+          ./gradlew test lint assembleDebug assembleRelease assembleStaging assembleStagingAndroidTest -PtoybolaTestBuildType=staging \
+            -PtoybolaLegacySigning=true -PtoybolaOptimizeRelease="$OPTIMIZE_RELEASE" \
+            "${args[@]}" --stacktrace --no-daemon 2>&1 | tee .ci-out/android-build.log
+          bash ci/verify_apks.sh
+      - name: Compile opt-in benchmark modules
+        if: inputs.benchmark_compile
+        working-directory: ${{ env.SOURCE_ROOT }}
         run: |
-          gradle wrapper --gradle-version 9.5.0
-          chmod +x gradlew
-          ./gradlew --version
-
-      - name: Unit tests
-        working-directory: ${{ steps.project.outputs.dir }}
-        run: ./gradlew test --stacktrace
-
-      - name: Android lint
-        working-directory: ${{ steps.project.outputs.dir }}
-        run: ./gradlew lint --stacktrace
-
-      - name: Build debug APK
-        working-directory: ${{ steps.project.outputs.dir }}
-        run: ./gradlew assembleDebug --stacktrace
-
-      - name: Upload app-debug.apk
+          set -euo pipefail
+          args=()
+          if [[ "$STRICT_DEPENDENCIES" == true ]]; then args+=( -PtoybolaStrictDependencies=true --dependency-verification strict ); else args+=( --write-locks --write-verification-metadata sha256 ); fi
+          ./gradlew :macrobenchmark:assembleStaging :microbenchmark:assembleReleaseAndroidTest -PtoybolaBenchmarks=true -PtoybolaOptimizeRelease="$OPTIMIZE_RELEASE" "${args[@]}" --no-daemon --stacktrace 2>&1 | tee .ci-out/benchmark-compile.log
+      - name: Run isolated real Room instrumentation on staging APK
+        if: inputs.full_runtime_checks
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disk-size: 4096M
+          heap-size: 512M
+          script: bash "$SOURCE_ROOT/ci/run_android_instrumentation.sh"
+      - name: Collect Android reports and dependency inputs
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ToyBola-0.18.0-debug-apk
-          path: ${{ steps.project.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk
+          name: android-control-reports-${{ env.TOYBOLA_VERSION }}
+          path: |
+            ${{ env.SOURCE_ROOT }}/.ci-out/
+            ${{ env.SOURCE_ROOT }}/app/build/reports/
+            ${{ env.SOURCE_ROOT }}/app/build/test-results/
+            ${{ env.SOURCE_ROOT }}/app/build/outputs/androidTest-results/
+            ${{ env.SOURCE_ROOT }}/app/schemas/
+            ${{ env.SOURCE_ROOT }}/app/build/outputs/mapping/
+            ${{ env.SOURCE_ROOT }}/gradlew
+            ${{ env.SOURCE_ROOT }}/gradlew.bat
+            ${{ env.SOURCE_ROOT }}/gradle/wrapper/
+            ${{ env.SOURCE_ROOT }}/gradle/verification-metadata.xml
+            ${{ env.SOURCE_ROOT }}/gradle/verification-keyring.keys
+            ${{ env.SOURCE_ROOT }}/gradle/verification-keyring.gpg
+            ${{ env.SOURCE_ROOT }}/gradle.lockfile
+            ${{ env.SOURCE_ROOT }}/app/gradle.lockfile
+            ${{ env.SOURCE_ROOT }}/macrobenchmark/gradle.lockfile
+            ${{ env.SOURCE_ROOT }}/microbenchmark/gradle.lockfile
+            ${{ env.SOURCE_ROOT }}/app/build/outputs/connected_android_test_additional_output/
+            ${{ env.SOURCE_ROOT }}/macrobenchmark/build/outputs/
+            ${{ env.SOURCE_ROOT }}/microbenchmark/build/outputs/
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Upload verified CONTROL APKs (not Production)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ToyBola-${{ env.TOYBOLA_VERSION }}-CONTROL-NOT-PRODUCTION
+          path: |
+            ${{ env.SOURCE_ROOT }}/app/build/outputs/apk/debug/*.apk
+            ${{ env.SOURCE_ROOT }}/app/build/outputs/apk/release/*.apk
+            ${{ env.SOURCE_ROOT }}/app/build/outputs/apk/staging/*.apk
           if-no-files-found: error
           retention-days: 14
 
   server:
-    name: Firebase rules + functions deploy
-    needs: android
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+    name: Server tests and dependency inputs (no cloud credentials)
+    needs: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      id-token: write
-
+    timeout-minutes: 180
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Locate server project
-        id: project
+      - uses: actions/download-artifact@v4
+        with:
+          name: exact-source-${{ env.TOYBOLA_VERSION }}
+          path: incoming
+      - name: Extract verified source
+        run: |
+          set -euo pipefail
+          (cd incoming && sha256sum -c SHA256SUMS.txt)
+          unzip -q "incoming/$SOURCE_ZIP"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run existing server tests
+        working-directory: ${{ env.SOURCE_ROOT }}
         shell: bash
         run: |
           set -euo pipefail
-          if [ -f firebase.json ] && [ -d functions ]; then
-            echo "dir=$PWD" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          ZIP_FILE=$(find . -maxdepth 3 -type f -name 'ToyBola_Factory_Source_*.zip' | sort -V | tail -n 1)
-          if [ -z "${ZIP_FILE:-}" ]; then
-            echo "ToyBola source ZIP not found." >&2
-            exit 1
-          fi
-          unzip -t "$ZIP_FILE" >/dev/null
-          rm -rf _server_source
-          mkdir -p _server_source
-          unzip -q "$ZIP_FILE" -d _server_source
-          FIREBASE_JSON=$(find _server_source -type f -name firebase.json | head -n 1)
-          if [ -z "${FIREBASE_JSON:-}" ]; then
-            echo "firebase.json not found inside source ZIP." >&2
-            exit 1
-          fi
-          echo "dir=$(dirname "$FIREBASE_JSON")" >> "$GITHUB_OUTPUT"
-
-      - name: Authenticate to Google Cloud with WIF
-        uses: google-github-actions/auth@v3
-        with:
-          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
-          project_id: ${{ vars.GCP_PROJECT_ID }}
-
-      - name: Set up gcloud
-        uses: google-github-actions/setup-gcloud@v3
-
-      - name: Set up Node 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Validate server source
-        working-directory: ${{ steps.project.outputs.dir }}
-        run: |
-          npm install --prefix functions --no-audit --no-fund
-          npm run check --prefix functions
-
-      - name: Install Firebase CLI
-        run: npm install --global firebase-tools@15.26.0 --no-audit --no-fund
-
-      - name: Remove retired Windows function if present
-        working-directory: ${{ steps.project.outputs.dir }}
-        env:
-          GOOGLE_CLOUD_PROJECT: ${{ vars.GCP_PROJECT_ID }}
-          GCLOUD_PROJECT: ${{ vars.GCP_PROJECT_ID }}
-        run: |
-          firebase functions:delete desktopApplyWrites \
-            --region europe-west1 \
-            --project "${{ vars.GCP_PROJECT_ID }}" \
-            --force || true
-
-      - name: Deploy Storage rules
-        working-directory: ${{ steps.project.outputs.dir }}
-        env:
-          GOOGLE_CLOUD_PROJECT: ${{ vars.GCP_PROJECT_ID }}
-          GCLOUD_PROJECT: ${{ vars.GCP_PROJECT_ID }}
-        run: |
-          # Storage rules use authenticated custom claims refreshed by getMyPolicy.
-          # Scope is only Storage, so it cannot delete Cloud Functions.
-          firebase deploy \
-            --project "${{ vars.GCP_PROJECT_ID }}" \
-            --only storage \
-            --force \
-            --non-interactive
-
-      - name: Deploy Firestore rules, indexes and Functions
-        working-directory: ${{ steps.project.outputs.dir }}
-        env:
-          GOOGLE_CLOUD_PROJECT: ${{ vars.GCP_PROJECT_ID }}
-          GCLOUD_PROJECT: ${{ vars.GCP_PROJECT_ID }}
-        run: |
-          firebase deploy \
-            --project "${{ vars.GCP_PROJECT_ID }}" \
-            --only firestore:rules,firestore:indexes,functions \
-            --non-interactive
-
-  bootstrap_admin:
-    name: One-time admin bootstrap
-    needs: server
-    if: github.event_name == 'workflow_dispatch' && inputs.bootstrap_admin == true && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      id-token: write
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Locate server project
-        id: project
+          mkdir -p .ci-out
+          npm run check --prefix functions 2>&1 | tee .ci-out/server-tests.log
+          (cd functions && node --experimental-test-coverage --test sync-merge.test.js sync-integration.test.js security.test.js calculation-engine.test.js tp-business.test.js) 2>&1 | tee .ci-out/server-coverage.log
+      - name: Resolve reviewed lock or bootstrap candidate lock
+        working-directory: ${{ env.SOURCE_ROOT }}/functions
         shell: bash
         run: |
           set -euo pipefail
-          ZIP_FILE=$(find . -maxdepth 3 -type f -name 'ToyBola_Factory_Source_*.zip' | sort -V | tail -n 1)
-          if [ -z "${ZIP_FILE:-}" ]; then
-            echo "ToyBola source ZIP not found." >&2
-            exit 1
+          if [[ "$STRICT_DEPENDENCIES" == true ]]; then test -f package-lock.json; fi
+          if [[ ! -f package-lock.json ]]; then
+            npm install --package-lock-only --ignore-scripts --no-audit --no-fund
           fi
-          rm -rf _bootstrap_source
-          mkdir -p _bootstrap_source
-          unzip -q "$ZIP_FILE" -d _bootstrap_source
-          FIREBASE_JSON=$(find _bootstrap_source -type f -name firebase.json | head -n 1)
-          if [ -z "${FIREBASE_JSON:-}" ]; then
-            echo "firebase.json not found inside source ZIP." >&2
-            exit 1
-          fi
-          echo "dir=$(dirname "$FIREBASE_JSON")" >> "$GITHUB_OUTPUT"
-
-      - name: Authenticate to Google Cloud with WIF
-        uses: google-github-actions/auth@v3
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm ls --all --json > ../.ci-out/npm-tree.json
+      - uses: actions/setup-java@v4
+        if: inputs.full_runtime_checks
         with:
-          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
-          project_id: ${{ vars.GCP_PROJECT_ID }}
-
-      - name: Set up Node 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Install Admin SDK dependencies
-        working-directory: ${{ steps.project.outputs.dir }}
-        run: npm install --prefix functions --no-audit --no-fund
-
-      - name: Bootstrap administrator
-        working-directory: ${{ steps.project.outputs.dir }}
-        env:
-          GOOGLE_CLOUD_PROJECT: ${{ vars.GCP_PROJECT_ID }}
-          GCLOUD_PROJECT: ${{ vars.GCP_PROJECT_ID }}
-          TOYBOLA_ADMIN_USER_CODE: ${{ secrets.TOYBOLA_ADMIN_USER_CODE }}
-          TOYBOLA_ADMIN_DEVICE_CODE: ${{ secrets.TOYBOLA_ADMIN_DEVICE_CODE }}
-          TOYBOLA_ADMIN_NAME: ${{ secrets.TOYBOLA_ADMIN_NAME }}
+          distribution: temurin
+          java-version: '21'
+      - name: Install isolated emulator dependencies
+        if: inputs.full_runtime_checks
+        working-directory: ${{ env.SOURCE_ROOT }}/tests/security-emulator
         run: |
-          test -n "$TOYBOLA_ADMIN_USER_CODE" || (echo "TOYBOLA_ADMIN_USER_CODE secret missing" >&2; exit 1)
-          test -n "$TOYBOLA_ADMIN_DEVICE_CODE" || (echo "TOYBOLA_ADMIN_DEVICE_CODE secret missing" >&2; exit 1)
-          node functions/scripts/bootstrap-admin.js
+          set -euo pipefail
+          if [[ "$STRICT_DEPENDENCIES" == true ]]; then test -f package-lock.json; fi
+          if [[ ! -f package-lock.json ]]; then npm install --package-lock-only --ignore-scripts --no-audit --no-fund; fi
+          npm ci --ignore-scripts --no-audit --no-fund
+      - name: Run actual Rules emulators
+        if: inputs.full_runtime_checks
+        working-directory: ${{ env.SOURCE_ROOT }}
+        run: |
+          set -euo pipefail
+          tests/security-emulator/node_modules/.bin/firebase emulators:exec --only firestore,storage --project demo-toybola-security --config firebase.json 'node --test tests/security-emulator/rules.test.cjs' 2>&1 | tee .ci-out/rules-emulator.log
+      - name: Run 100 authenticated concurrent clients against local Auth Functions Firestore
+        if: inputs.full_runtime_checks
+        working-directory: ${{ env.SOURCE_ROOT }}
+        env:
+          GCLOUD_PROJECT: demo-toybola-release
+        run: |
+          set -euo pipefail
+          tests/security-emulator/node_modules/.bin/firebase emulators:exec --only auth,firestore,functions --project demo-toybola-release --config firebase.json 'node tests/release-emulator/run.cjs' 2>&1 | tee .ci-out/parallel-emulator.log
+      - name: Run 500000 document readback capacity on fresh Firestore emulator
+        if: inputs.full_runtime_checks
+        working-directory: ${{ env.SOURCE_ROOT }}
+        env:
+          GCLOUD_PROJECT: demo-toybola-capacity
+        run: |
+          set -euo pipefail
+          tests/security-emulator/node_modules/.bin/firebase emulators:exec --only firestore --project demo-toybola-capacity --config firebase.json 'node tests/release-emulator/capacity.cjs' 2>&1 | tee .ci-out/firestore-capacity.log
+      - name: Collect server reports and candidate lock
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-control-reports-${{ env.TOYBOLA_VERSION }}
+          path: |
+            ${{ env.SOURCE_ROOT }}/.ci-out/
+            ${{ env.SOURCE_ROOT }}/functions/package-lock.json
+            ${{ env.SOURCE_ROOT }}/tests/security-emulator/package-lock.json
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
 
-  provision_user:
-    name: Provision pilot user
-    needs: server
-    if: github.event_name == 'workflow_dispatch' && inputs.provision_user == true && github.ref == 'refs/heads/main'
+  gate:
+    name: RC Control Gate — not Production approval
+    needs: [prepare, android, server]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report verification status
+        env:
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          ANDROID_RESULT: ${{ needs.android.result }}
+          SERVER_RESULT: ${{ needs.server.result }}
+        run: |
+          set -euo pipefail
+          printf 'Prepare: %s\nAndroid: %s\nServer: %s\n' "$PREPARE_RESULT" "$ANDROID_RESULT" "$SERVER_RESULT" >> "$GITHUB_STEP_SUMMARY"
+          echo 'Control build only. Production remains blocked until independent release evidence, reviewed dependencies, signing, device upgrade, staging, 500000 records and 100 clients pass.' >> "$GITHUB_STEP_SUMMARY"
+          test "$PREPARE_RESULT" = success && test "$ANDROID_RESULT" = success && test "$SERVER_RESULT" = success
+
+  release_evidence:
+    name: Mandatory Release Gate (independent evidence, no deployment)
+    if: inputs.review_release
+    needs: [prepare, android, server, gate]
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      contents: read
-      id-token: write
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Locate server project
-        id: project
-        shell: bash
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ToyBola-${{ env.TOYBOLA_VERSION }}-CONTROL-NOT-PRODUCTION
+          path: control-apks
+      - uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: 'true'
+          log-accepted-android-sdk-licenses: 'false'
+          packages: 'build-tools;36.0.0'
+      - name: Reject missing actual release evidence
+        env:
+          FULL_RUNTIME: ${{ inputs.full_runtime_checks }}
         run: |
           set -euo pipefail
-          ZIP_FILE=$(find . -maxdepth 3 -type f -name 'ToyBola_Factory_Source_*.zip' | sort -V | tail -n 1)
-          if [ -z "${ZIP_FILE:-}" ]; then
-            echo "ToyBola source ZIP not found." >&2
-            exit 1
-          fi
-          rm -rf _provision_source
-          mkdir -p _provision_source
-          unzip -q "$ZIP_FILE" -d _provision_source
-          FIREBASE_JSON=$(find _provision_source -type f -name firebase.json | head -n 1)
-          if [ -z "${FIREBASE_JSON:-}" ]; then
-            echo "firebase.json not found inside source ZIP." >&2
-            exit 1
-          fi
-          echo "dir=$(dirname "$FIREBASE_JSON")" >> "$GITHUB_OUTPUT"
-
-      - name: Authenticate to Google Cloud with WIF
-        uses: google-github-actions/auth@v3
-        with:
-          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
-          project_id: ${{ vars.GCP_PROJECT_ID }}
-
-      - name: Set up Node 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Install Admin SDK dependencies
-        working-directory: ${{ steps.project.outputs.dir }}
-        run: npm install --prefix functions --no-audit --no-fund
-
-      - name: Provision user
-        working-directory: ${{ steps.project.outputs.dir }}
-        env:
-          GOOGLE_CLOUD_PROJECT: ${{ vars.GCP_PROJECT_ID }}
-          GCLOUD_PROJECT: ${{ vars.GCP_PROJECT_ID }}
-          TOYBOLA_USER_CODE: ${{ secrets.TOYBOLA_PROVISION_USER_CODE }}
-          TOYBOLA_DEVICE_CODE: ${{ secrets.TOYBOLA_PROVISION_DEVICE_CODE }}
-          TOYBOLA_DISPLAY_NAME: ${{ inputs.provision_name }}
-          TOYBOLA_ROLE: ${{ inputs.provision_role }}
-          TOYBOLA_BRIGADES: ${{ inputs.provision_brigades }}
-          TOYBOLA_ALL_BRIGADES: ${{ inputs.provision_all_brigades }}
-        run: |
-          test -n "$TOYBOLA_USER_CODE" || (echo "TOYBOLA_PROVISION_USER_CODE secret missing" >&2; exit 1)
-          test -n "$TOYBOLA_DEVICE_CODE" || (echo "TOYBOLA_PROVISION_DEVICE_CODE secret missing" >&2; exit 1)
-          test -n "$TOYBOLA_DISPLAY_NAME" || (echo "provision_name input missing" >&2; exit 1)
-          node functions/scripts/provision-user.js
+          [[ "$STRICT_DEPENDENCIES" == true && "$OPTIMIZE_RELEASE" == true && "$FULL_RUNTIME" == true ]]
+          unzip -q "$SOURCE_ZIP" -d gate-source
+          mapfile -t apks < <(find control-apks -type f -path '*/release/*.apk')
+          [[ ${#apks[@]} == 1 ]]
+          python3 "gate-source/$SOURCE_ROOT/ci/release_gate.py" --source "$SOURCE_ZIP" --apk "${apks[0]}" --bundle release-review --apksigner "$ANDROID_HOME/build-tools/36.0.0/apksigner" --aapt "$ANDROID_HOME/build-tools/36.0.0/aapt"
+          echo 'Evidence completeness passed; this workflow has no deploy action.' >> "$GITHUB_STEP_SUMMARY"
