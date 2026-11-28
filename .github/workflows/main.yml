@@ -67,6 +67,26 @@ jobs:
           set -euo pipefail
           printf '%s  %s\n' "$SOURCE_SHA256" "$SOURCE_ZIP" | sha256sum -c -
           unzip -q "$SOURCE_ZIP"
+      - name: Apply audited RC2 Kotlin compile fix (two named modifier arguments)
+        working-directory: ${{ env.SOURCE_ROOT }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          p = Path('app/src/main/java/uz/toybola/factory/ui/screens/TpOperationsScreens.kt')
+          old = p.read_bytes()
+          assert hashlib.sha256(old).hexdigest() == '6c4596730436d3d3309826a5be2c25b143a123657080a504ab0aabfe831365d5'
+          lines = old.splitlines(keepends=True)
+          for i, label in ((601,b'Excel'), (602,b'PDF')):
+              assert b'OutlinedButton(enabled = !exportController.busy' in lines[i]
+              assert b'}, Modifier.weight(1f)) { Text("' + label + b'") }' in lines[i]
+              lines[i] = lines[i].replace(b'}, Modifier.weight(1f)) { Text(', b'}, modifier = Modifier.weight(1f)) { Text(')
+          new = b''.join(lines)
+          assert hashlib.sha256(new).hexdigest() == '5b39227ae5bd7d0fbad886894294c57c97b7996222c893bad443fa76bbaa0715'
+          p.write_bytes(new)
+          print('Applied and verified two-line Kotlin named modifier fix')
+          PY
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
