@@ -2,7 +2,7 @@ name: ToyBola RC2 11.1 control build (NO DEPLOY)
 on:
   push:
     branches: [control/rc2-11-1]
-    paths: [ToyBola_Factory_Source_1.0.0-rc.2.zip]
+    paths: [ToyBola_Factory_Source_1.0.0-rc.2.zip, .github/workflows/main.yml]
 permissions:
   contents: read
 concurrency:
@@ -91,7 +91,18 @@ jobs:
         run: |
           set -euo pipefail
           ./gradlew --version | tee .ci-out/gradle-version.txt
-          ./gradlew test lint assembleDebug assembleRelease assembleStaging assembleStagingAndroidTest -PtoybolaTestBuildType=staging -PtoybolaLegacySigning=true -PtoybolaOptimizeRelease=false --write-locks --write-verification-metadata sha256 --stacktrace --no-daemon 2>&1 | tee .ci-out/android-build.log
+          ./gradlew test lint assembleDebug assembleRelease assembleStaging assembleStagingAndroidTest -PtoybolaTestBuildType=staging -PtoybolaLegacySigning=true -PtoybolaOptimizeRelease=false --write-locks --write-verification-metadata sha256 --stacktrace --no-daemon --no-parallel --max-workers=1 2>&1 | tee .ci-out/android-build.log
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          schemas = list(Path('app/schemas').rglob('*.json'))
+          assert schemas, 'Room schema export missing'
+          for p in schemas:
+              with p.open() as f:
+                  schema = json.load(f)
+              assert isinstance(schema.get('database'), dict), str(p)
+              print('Room schema OK:', p)
+          PY
           bash ci/verify_apks.sh
       - name: Preserve reports even on failure
         if: always()
