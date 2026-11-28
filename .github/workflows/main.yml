@@ -87,6 +87,165 @@ jobs:
           p.write_bytes(new)
           print('Applied and verified two-line Kotlin named modifier fix')
           PY
+      - name: Align obsolete unit-test fixtures with approved rules and add negative cases
+        working-directory: ${{ env.SOURCE_ROOT }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          root = Path('app/src/test/java/uz/toybola/factory/core/data')
+          def edit(name, sha, replacements):
+              p = root / name
+              raw = p.read_bytes()
+              assert hashlib.sha256(raw).hexdigest() == sha, name
+              s = raw.decode('utf-8')
+              for old, new in replacements:
+                  assert s.count(old) == 1, (name, old)
+                  s = s.replace(old, new)
+              p.write_bytes(s.encode('utf-8'))
+              print(name, 'patched SHA256', hashlib.sha256(p.read_bytes()).hexdigest())
+          edit('MonitoringMetricsTest.kt', 'ee8c72edad19f8340ff96df3cdc03d13f6d11db531d4381c6cd888314559dafc', [
+              ('evaluatedAt = "2026-08-18T10:00:00"', 'evaluatedAt = "2026-08-18T' + '
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: 'true'
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.5.0'
+          cache-read-only: true
+      - name: Bootstrap official wrapper and record dependencies
+        working-directory: ${{ env.SOURCE_ROOT }}
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-out
+          bash ci/bootstrap-gradle.sh 2>&1 | tee .ci-out/wrapper.log
+      - uses: gradle/actions/wrapper-validation@v4
+      - name: Build control variants, run tests and lint
+        working-directory: ${{ env.SOURCE_ROOT }}
+        run: |
+          set -euo pipefail
+          ./gradlew --version | tee .ci-out/gradle-version.txt
+          ./gradlew test lint assembleDebug assembleRelease assembleStaging assembleStagingAndroidTest -PtoybolaTestBuildType=staging -PtoybolaLegacySigning=true -PtoybolaOptimizeRelease=false --write-locks --write-verification-metadata sha256 --stacktrace --no-daemon --no-parallel --max-workers=1 2>&1 | tee .ci-out/android-build.log
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          schemas = list(Path('app/schemas').rglob('*.json'))
+          assert schemas, 'Room schema export missing'
+          for p in schemas:
+              with p.open() as f:
+                  schema = json.load(f)
+              assert isinstance(schema.get('database'), dict), str(p)
+              print('Room schema OK:', p)
+          PY
+          bash ci/verify_apks.sh
+      - name: Preserve reports even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc2-android-control-reports
+          path: |
+            ${{ env.SOURCE_ROOT }}/.ci-out/
+            ${{ env.SOURCE_ROOT }}/app/build/reports/
+            ${{ env.SOURCE_ROOT }}/app/build/test-results/
+            ${{ env.SOURCE_ROOT }}/app/schemas/
+            ${{ env.SOURCE_ROOT }}/gradlew
+            ${{ env.SOURCE_ROOT }}/gradlew.bat
+            ${{ env.SOURCE_ROOT }}/gradle/wrapper/
+            ${{ env.SOURCE_ROOT }}/gradle/verification-metadata.xml
+            ${{ env.SOURCE_ROOT }}/gradle.lockfile
+            ${{ env.SOURCE_ROOT }}/app/gradle.lockfile
+          include-hidden-files: true
+          if-no-files-found: warn
+      - name: Upload successful control APKs (NOT Production)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ToyBola-RC2-CONTROL-NOT-PRODUCTION
+          path: |
+            ${{ env.SOURCE_ROOT }}/app/build/outputs/apk/debug/*.apk
+            ${{ env.SOURCE_ROOT }}/app/build/outputs/apk/release/*.apk
+            ${{ env.SOURCE_ROOT }}/app/build/outputs/apk/staging/*.apk
+          if-no-files-found: error
+  server:
+    name: Server regression and candidate npm locks (no cloud credentials)
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rc2-verified-source
+      - name: Extract
+        run: |
+          set -euo pipefail
+          printf '%s  %s\n' "$SOURCE_SHA256" "$SOURCE_ZIP" | sha256sum -c -
+          unzip -q "$SOURCE_ZIP"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run server tests
+        working-directory: ${{ env.SOURCE_ROOT }}
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-out
+          npm run check --prefix functions 2>&1 | tee .ci-out/server-tests.log
+      - name: Resolve candidate locks and verify install
+        working-directory: ${{ env.SOURCE_ROOT }}
+        run: |
+          set -euo pipefail
+          for dir in functions tests/security-emulator; do
+            (cd "$dir"; if [[ ! -f package-lock.json ]]; then npm install --package-lock-only --ignore-scripts --no-audit --no-fund; fi; npm ci --ignore-scripts --no-audit --no-fund)
+          done
+      - name: Preserve server results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc2-server-control-reports
+          path: |
+            ${{ env.SOURCE_ROOT }}/.ci-out/
+            ${{ env.SOURCE_ROOT }}/functions/package-lock.json
+            ${{ env.SOURCE_ROOT }}/tests/security-emulator/package-lock.json
+          include-hidden-files: true
+          if-no-files-found: warn
+ + '{when (round) { 1 -> "10:00"; 2 -> "13:00"; else -> "16:00" }}:00"'),
+              ('    @Test\n    fun incompleteDayDoesNotReturnMisleadingPercentage()', '''    @Test
+              fun earlyRoundsReduceQualityMonitoringScore() {
+                  val base = completeData()
+                  val early = base.copy(qualityRounds = base.qualityRounds.map {
+                      it.copy(evaluatedAt = "2026-08-18T10:00:00")
+                  })
+                  assertEquals(50.0 + 50.0 / 3.0, early.monitoringMetric(MonitoringMetricKind.QUALITY, d, d).percentage!!, 0.001)
+              }
+
+              @Test
+              fun incompleteDayDoesNotReturnMisleadingPercentage()'''.replace('\n          ', '\n'))
+          ])
+          edit('TpModelsTest.kt', 'a6abc3fb9a22a54eb1826e7bdfe41060e62e0fc75c9a27f6f6ddb0776da49783', [
+              ('workers = listOf(worker), jobs = listOf(job),\n            attendance', '''workers = listOf(worker), jobs = listOf(job),
+                      materials = listOf(TpMaterial("mat", "S1", "S1", TpMaterialType.RESIN, 20.0,
+                          movements = listOf(
+                              TpMaterialMovement("out1", TpMaterialMovementKind.OUT, 3.0, "2026-08-22T10:00", sourceJobId = "j", sourceKind = TpMaterialSourceKind.JOB_DELIVERY),
+                              TpMaterialMovement("out2", TpMaterialMovementKind.OUT, 2.0, "2026-08-23T10:00", sourceJobId = "j", sourceKind = TpMaterialSourceKind.JOB_DELIVERY),
+                              TpMaterialMovement("in1", TpMaterialMovementKind.IN, 7.0, "2026-08-23T11:00")
+                          )
+                      )),
+                      attendance'''.replace('\n          ', '\n')),
+              ('        assertTrue(report.rows.any { it.firstOrNull() == "SERYO" && it.getOrNull(2) == "S1" })', '''        assertEquals(listOf("5"), report.rows.filter { it[0] == "SERYO REJA" && it[2] == "S1" }.map { it[4] })
+                  assertEquals(listOf("2"), report.rows.filter { it[0] == "HAQIQIY CHIQIM" && it[2] == "S1" }.map { it[4] })
+                  val scoped = buildTpReport(data, "2026-08-23", "2026-08-23", "b")
+                  assertEquals(listOf("2"), scoped.rows.filter { it[0] == "HAQIQIY CHIQIM" && it[2] == "S1" }.map { it[4] })
+                  val previous = buildTpReport(data, "2026-08-22", "2026-08-22", null)
+                  assertEquals(listOf("3"), previous.rows.filter { it[0] == "HAQIQIY CHIQIM" && it[2] == "S1" }.map { it[4] })
+                  val confirmed = buildTpReport(data, "2026-08-01", "2026-08-01", null)
+                  assertTrue(confirmed.rows.none { it[0] == "SERYO REJA" || it[0] == "HAQIQIY CHIQIM" })
+                  val noLedger = buildTpReport(data.copy(materials = emptyList()), "2026-08-23", "2026-08-23", null)
+                  assertTrue(noLedger.rows.none { it[0] == "HAQIQIY CHIQIM" })'''.replace('\n          ', '\n'))
+          ])
+          PY
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
