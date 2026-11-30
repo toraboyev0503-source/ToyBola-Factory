@@ -1,8 +1,8 @@
-name: ToyBola RC3 CursorWindow hotfix (NO DEPLOY)
+name: ToyBola RC4 11.2.1 database control (NO DEPLOY)
 on:
   push:
     branches: [control/rc2-11-1]
-    paths: [ToyBola_Factory_Source_1.0.0-rc.2.zip, .github/workflows/main.yml]
+    paths: [ToyBola_Factory_Source_1.0.0-rc.2.zip, .github/workflows/main.yml, control-patches/rc4-db.bundle.b64]
 permissions:
   contents: read
 concurrency:
@@ -47,9 +47,10 @@ jobs:
           python3 -m unittest discover -s "$SOURCE_ROOT/ci" -p 'test_*.py' -v
           mkdir -p verified
           cp "$SOURCE_ZIP" verified/
+          cp control-patches/rc4-db.bundle.b64 verified/
       - uses: actions/upload-artifact@v4
         with:
-          name: rc2-verified-source
+          name: rc4-verified-base
           path: verified/
           retention-days: 3
           if-no-files-found: error
@@ -150,6 +151,43 @@ jobs:
           print('RC3 legacy snapshot chunking and two additive Room tests applied')
           PY
           python3 ci/verify_release_inputs.py
+      - name: Apply exact RC4 database patch and run host regressions
+        working-directory: ${{ env.SOURCE_ROOT }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, hashlib, json, subprocess, zlib
+          from pathlib import Path
+          bundle = Path('../rc4-db.bundle.b64').read_bytes().strip()
+          assert hashlib.sha256(bundle).hexdigest() == '29a0b961dbdd6fc9e1b3b38c2268ac89b49d5820fc7cca429c3cd0e71205858f'
+          data = json.loads(zlib.decompress(base64.b64decode(bundle, validate=True)))
+          def check(items):
+              for name, expected in items.items():
+                  p = Path(name).resolve()
+                  assert p.is_relative_to(Path.cwd())
+                  actual = hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else None
+                  assert actual == expected, (name, actual, expected)
+          check(data['before'])
+          subprocess.run(['patch','-p1','--batch','--fuzz=0','--forward'], input=data['patch'].encode(), check=True)
+          check(data['after'])
+          print('All RC4 source pre/post SHA256 checks passed')
+          PY
+          python3 ci/verify_release_inputs.py
+          mkdir -p .ci-out
+          python3 -m unittest discover -s ci -p 'test_*.py' -v 2>&1 | tee .ci-out/rc4-host-tests.log
+      - name: Preserve exact compiled candidate source
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc4-source-candidate
+          path: |
+            ${{ env.SOURCE_ROOT }}/app/src/main/java/uz/toybola/factory/core/local/
+            ${{ env.SOURCE_ROOT }}/app/src/androidTest/java/uz/toybola/factory/core/local/
+            ${{ env.SOURCE_ROOT }}/app/src/test/java/uz/toybola/factory/core/data/
+            ${{ env.SOURCE_ROOT }}/app/src/main/java/uz/toybola/factory/ui/screens/TpOperationsScreens.kt
+            ${{ env.SOURCE_ROOT }}/ci/test_rc4_bounded_reads.py
+            ${{ env.SOURCE_ROOT }}/version.properties
+            ${{ env.SOURCE_ROOT }}/functions/package.json
+          if-no-files-found: error
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -192,20 +230,37 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Execute real Android Room regression on staging (synthetic data only)
+      - name: Execute Room regressions and 500k DAO capacity on isolated staging
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 35
           arch: x86_64
           target: google_apis
-          disk-size: 4096M
+          disk-size: 8192M
           heap-size: 512M
-          script: cd "$SOURCE_ROOT" && ./gradlew connectedStagingAndroidTest -PtoybolaTestBuildType=staging -PtoybolaLegacySigning=true -PtoybolaOptimizeRelease=false -Pandroid.testInstrumentationRunnerArguments.class=uz.toybola.factory.core.local.LocalRoomIntegrationTest --no-daemon --no-parallel --max-workers=1 --stacktrace
+          script: cd "$SOURCE_ROOT" && ./gradlew connectedStagingAndroidTest -PtoybolaTestBuildType=staging -PtoybolaLegacySigning=true -PtoybolaOptimizeRelease=false -Pandroid.testInstrumentationRunnerArguments.class=uz.toybola.factory.core.local.LocalRoomIntegrationTest,uz.toybola.factory.core.local.ReleaseRoomCapacityTest --no-daemon --no-parallel --max-workers=1 --stacktrace
+      - name: Require actual migration and capacity test results
+        working-directory: ${{ env.SOURCE_ROOT }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          cases = []
+          for p in Path('app/build/outputs/androidTest-results/connected/staging').glob('TEST-*.xml'):
+              cases.extend(ET.parse(p).getroot().iter('testcase'))
+          assert cases, 'No Android test results'
+          names = {c.attrib.get('name') for c in cases}
+          required = {'largeLegacySnapshotReadPreservesBytesAndOriginalRow','largeV1DatabaseMigratesWithoutDiscardingSnapshot','oversizedNormalizedRowsAndBaselineAreLossless','metadataQueriesSkipPayloadAndKeepScopeAndDates','fiveHundredThousandRowsAndAtomicOutbox'}
+          assert required <= names, (required-names)
+          assert all(not any(c.find(tag) is not None for tag in ('failure','error','skipped')) for c in cases)
+          assert len(cases) >= 10, len(cases)
+          print('Android migration and capacity evidence:', len(cases), 'passed')
+          PY
       - name: Preserve reports even on failure
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rc3-android-control-reports
+          name: rc4-android-control-reports
           path: |
             ${{ env.SOURCE_ROOT }}/.ci-out/
             ${{ env.SOURCE_ROOT }}/app/build/reports/
@@ -226,7 +281,7 @@ jobs:
       - name: Upload successful control APKs (NOT Production)
         uses: actions/upload-artifact@v4
         with:
-          name: ToyBola-RC3-CONTROL-NOT-PRODUCTION
+          name: ToyBola-RC4-CONTROL-NOT-PRODUCTION
           path: |
             ${{ env.SOURCE_ROOT }}/app/build/outputs/apk/debug/*.apk
             ${{ env.SOURCE_ROOT }}/app/build/outputs/apk/release/*.apk
@@ -249,6 +304,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Align server package metadata with RC4 (no business code change)
+        working-directory: ${{ env.SOURCE_ROOT }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          p = Path('functions/package.json')
+          raw = p.read_bytes()
+          assert raw.count(b'"version": "1.0.0-rc.2"') == 1
+          new = raw.replace(b'"version": "1.0.0-rc.2"',b'"version": "1.0.0-rc.4"')
+          assert hashlib.sha256(new).hexdigest() == 'a659a2c506bf46f7bb7779b912ec6f683f8a327c44abe57702ea7f776db6c9d4'
+          p.write_bytes(new)
+          PY
       - name: Run server tests
         working-directory: ${{ env.SOURCE_ROOT }}
         run: |
@@ -266,7 +334,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rc2-server-control-reports
+          name: rc4-server-control-reports
           path: |
             ${{ env.SOURCE_ROOT }}/.ci-out/
             ${{ env.SOURCE_ROOT }}/functions/package-lock.json
