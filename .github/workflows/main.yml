@@ -108,6 +108,22 @@ jobs:
           edit('MonitoringMetricsTest.kt', 'ee8c72edad19f8340ff96df3cdc03d13f6d11db531d4381c6cd888314559dafc', [["evaluatedAt = \"2026-08-18T10:00:00\"","evaluatedAt = \"2026-08-18T\" + (when (round) { 1 -> \"10:00\"; 2 -> \"13:00\"; else -> \"16:00\" }) + \":00\""],["    @Test\n    fun incompleteDayDoesNotReturnMisleadingPercentage()","    @Test\n    fun earlyRoundsReduceQualityMonitoringScore() {\n        val base = completeData()\n        val early = base.copy(qualityRounds = base.qualityRounds.map {\n            it.copy(evaluatedAt = \"2026-08-18T10:00:00\")\n        })\n        assertEquals(50.0 + 50.0 / 3.0, early.monitoringMetric(MonitoringMetricKind.QUALITY, d, d).percentage!!, 0.001)\n    }\n\n    @Test\n    fun incompleteDayDoesNotReturnMisleadingPercentage()"]])
           edit('TpModelsTest.kt', 'a6abc3fb9a22a54eb1826e7bdfe41060e62e0fc75c9a27f6f6ddb0776da49783', [["workers = listOf(worker), jobs = listOf(job),\n            attendance","workers = listOf(worker), jobs = listOf(job),\n            materials = listOf(TpMaterial(\"mat\", \"S1\", \"S1\", TpMaterialType.RESIN, 20.0,\n                movements = listOf(\n                    TpMaterialMovement(\"out1\", TpMaterialMovementKind.OUT, 3.0, \"2026-08-22T10:00\", sourceJobId = \"j\", sourceKind = TpMaterialSourceKind.JOB_DELIVERY),\n                    TpMaterialMovement(\"out2\", TpMaterialMovementKind.OUT, 2.0, \"2026-08-23T10:00\", sourceJobId = \"j\", sourceKind = TpMaterialSourceKind.JOB_DELIVERY),\n                    TpMaterialMovement(\"in1\", TpMaterialMovementKind.IN, 7.0, \"2026-08-23T11:00\")\n                )\n            )),\n            attendance"],["        assertTrue(report.rows.any { it.firstOrNull() == \"SERYO\" && it.getOrNull(2) == \"S1\" })","        assertEquals(listOf(\"5\"), report.rows.filter { it[0] == \"SERYO REJA\" && it[2] == \"S1\" }.map { it[4] })\n        assertEquals(listOf(\"2\"), report.rows.filter { it[0] == \"HAQIQIY CHIQIM\" && it[2] == \"S1\" }.map { it[4] })\n        val scoped = buildTpReport(data, \"2026-08-23\", \"2026-08-23\", \"b\")\n        assertEquals(listOf(\"2\"), scoped.rows.filter { it[0] == \"HAQIQIY CHIQIM\" && it[2] == \"S1\" }.map { it[4] })\n        val previous = buildTpReport(data, \"2026-08-22\", \"2026-08-22\", null)\n        assertEquals(listOf(\"3\"), previous.rows.filter { it[0] == \"HAQIQIY CHIQIM\" && it[2] == \"S1\" }.map { it[4] })\n        val confirmed = buildTpReport(data, \"2026-08-01\", \"2026-08-01\", null)\n        assertTrue(confirmed.rows.none { it[0] == \"SERYO REJA\" || it[0] == \"HAQIQIY CHIQIM\" })\n        val noLedger = buildTpReport(data.copy(materials = emptyList()), \"2026-08-23\", \"2026-08-23\", null)\n        assertTrue(noLedger.rows.none { it[0] == \"HAQIQIY CHIQIM\" })"]])
           PY
+      - name: Fix typed SQLite bind arguments in Room migration instrumentation test
+        working-directory: ${{ env.SOURCE_ROOT }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          p = Path('app/src/androidTest/java/uz/toybola/factory/core/local/LocalRoomIntegrationTest.kt')
+          raw = p.read_bytes()
+          assert hashlib.sha256(raw).hexdigest() == '021cb8d517263eb2b3a11daec266002200fd146fa7795e25d2f3548e15599c38'
+          old = b'arrayOf(scope,fixture,1L)'
+          new = b'arrayOf<Any>(scope,fixture,1L)'
+          assert raw.count(old) == 1
+          p.write_bytes(raw.replace(old, new))
+          print('Explicit heterogeneous SQLite bind argument type; migration test preserved')
+          PY
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
