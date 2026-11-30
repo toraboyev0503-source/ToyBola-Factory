@@ -62,7 +62,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: rc2-verified-source
+          name: rc4-verified-base
       - name: Extract
         run: |
           set -euo pipefail
@@ -295,7 +295,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: rc2-verified-source
+          name: rc4-verified-base
       - name: Extract
         run: |
           set -euo pipefail
