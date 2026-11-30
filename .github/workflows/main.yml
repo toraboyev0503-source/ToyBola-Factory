@@ -1,4 +1,4 @@
-name: ToyBola RC2 11.1 control build (NO DEPLOY)
+name: ToyBola RC3 CursorWindow hotfix (NO DEPLOY)
 on:
   push:
     branches: [control/rc2-11-1]
@@ -124,6 +124,32 @@ jobs:
           p.write_bytes(raw.replace(old, new))
           print('Explicit heterogeneous SQLite bind argument type; migration test preserved')
           PY
+      - name: Apply RC3 CursorWindow data-preservation hotfix
+        working-directory: ${{ env.SOURCE_ROOT }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          def replace(path, before, after):
+              p = Path(path)
+              data = p.read_bytes()
+              before = before.encode('utf-8')
+              after = after.encode('utf-8')
+              assert data.count(before) == 1, path
+              p.write_bytes(data.replace(before, after))
+          dao = 'app/src/main/java/uz/toybola/factory/core/local/LocalDao.kt'
+          assert hashlib.sha256(Path(dao).read_bytes()).hexdigest() == 'ea0ca16441882fa3ec35847f384158105429a0f072bbe0b56d8b3a0cb5b05150'
+          replace(dao, "import androidx.room.Delete\n", "import androidx.room.Delete\nimport androidx.room.Transaction\nimport java.nio.ByteBuffer\n")
+          replace(dao, "@Dao\ninterface AppSnapshotDao {\n    @Query(\"SELECT * FROM app_snapshots WHERE snapshotKey = :key LIMIT 1\") fun get(key: String): AppSnapshotEntity?\n    @Upsert fun put(row: AppSnapshotEntity)\n    @Query(\"DELETE FROM app_snapshots WHERE snapshotKey = :key\") fun delete(key: String)\n}", "data class LegacySnapshotHeader(val updatedAtEpochMs: Long, val payloadBytes: Long)\n\n@Dao\nabstract class AppSnapshotDao {\n    @Query(\"SELECT updatedAtEpochMs, length(CAST(payload AS BLOB)) AS payloadBytes FROM app_snapshots WHERE snapshotKey = :key LIMIT 1\")\n    abstract fun header(key: String): LegacySnapshotHeader?\n\n    @Query(\"SELECT substr(CAST(payload AS BLOB), :start, :count) FROM app_snapshots WHERE snapshotKey = :key LIMIT 1\")\n    abstract fun payloadChunk(key: String, start: Long, count: Int): ByteArray?\n\n    /** Bounded cursor rows; decode UTF-8 only after reconstructing the original bytes.\n     * The transaction keeps one consistent snapshot and never modifies its legacy source.\n     */\n    @Transaction\n    open fun get(key: String): AppSnapshotEntity? {\n        val meta = header(key) ?: return null\n        require(meta.payloadBytes in 0L..Int.MAX_VALUE.toLong()) { \"Legacy snapshot size is invalid\" }\n        val bytes = ByteArray(meta.payloadBytes.toInt())\n        var offset = 0\n        while (offset < bytes.size) {\n            val count = minOf(128 * 1024, bytes.size - offset)\n            val chunk = checkNotNull(payloadChunk(key, offset.toLong() + 1L, count)) { \"Legacy snapshot chunk missing\" }\n            check(chunk.size == count) { \"Legacy snapshot chunk size mismatch\" }\n            chunk.copyInto(bytes, offset)\n            offset += count\n        }\n        val payload = Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()\n        return AppSnapshotEntity(key, payload, meta.updatedAtEpochMs)\n    }\n\n    @Upsert abstract fun put(row: AppSnapshotEntity)\n    @Query(\"DELETE FROM app_snapshots WHERE snapshotKey = :key\") abstract fun delete(key: String)\n}")
+          test = 'app/src/androidTest/java/uz/toybola/factory/core/local/LocalRoomIntegrationTest.kt'
+          assert 'arrayOf<Any>(scope,fixture,1L)' in Path(test).read_text()
+          replace(test, "    @Test fun transactionalBusinessOutboxRollbackAndParentUpdate() {", "    @Test fun largeLegacySnapshotReadPreservesBytesAndOriginalRow() {\n        val name = \"legacy-large-\" + UUID.randomUUID() + \".db\"\n        val db = Room.databaseBuilder(context, ToyBolaRoomDatabase::class.java, name)\n            .allowMainThreadQueries().build()\n        try {\n            val payload = \"{\\\"text\\\":\\\"\" + \"a\".repeat(128 * 1024 - 10) +\n                \"Oʻzbek 🧪\".repeat(450_000) + \"\\\"}\"\n            val original = AppSnapshotEntity(scope, payload, 123456789L)\n            val dao = db.snapshots()\n            dao.put(original)\n            assertTrue(payload.toByteArray(Charsets.UTF_8).size > 4 * 1024 * 1024)\n            assertEquals(original, dao.get(scope))\n            assertEquals(original, dao.get(scope))\n            assertNull(dao.get(\"missing-snapshot\"))\n            assertEquals(payload.toByteArray(Charsets.UTF_8).size.toLong(), dao.header(scope)?.payloadBytes)\n        } finally {\n            db.close(); context.deleteDatabase(name)\n        }\n    }\n    @Test fun largeV1DatabaseMigratesWithoutDiscardingSnapshot() {\n        val name = \"legacy-v1-large-\" + UUID.randomUUID() + \".db\"\n        val path = context.getDatabasePath(name); path.parentFile?.mkdirs()\n        val raw = \" \".repeat(5 * 1024 * 1024) + fixture\n        SQLiteDatabase.openOrCreateDatabase(path, null).use { sqlite ->\n            sqlite.execSQL(\"CREATE TABLE app_snapshots (snapshotKey TEXT NOT NULL PRIMARY KEY,payload TEXT NOT NULL,updatedAtEpochMs INTEGER NOT NULL)\")\n            sqlite.execSQL(\"INSERT INTO app_snapshots VALUES (?,?,?)\", arrayOf<Any>(scope, raw, 1L))\n            sqlite.version = 1\n        }\n        val db = Room.databaseBuilder(context, ToyBolaRoomDatabase::class.java, name)\n            .addMigrations(ToyBolaRoomStore.MIGRATION_1_2,ToyBolaRoomStore.MIGRATION_2_3)\n            .allowMainThreadQueries().build()\n        try {\n            assertEquals(AppSnapshotEntity(scope, raw, 1L), db.snapshots().get(scope))\n            populate(db, raw)\n            assertEquals(1, db.local().count(scope, \"receipts\"))\n            assertEquals(AppSnapshotEntity(scope, raw, 1L), db.snapshots().get(scope))\n            val root = checkNotNull(db.local().root(scope))\n            val restored = LocalRecordCodec.restore(root.shape, db.local().records(scope), db.local().children(scope), db.local().amounts(scope))\n            assertEquals(LocalRecordCodec.digest(LocalRecordCodec.parse(fixture)), LocalRecordCodec.digest(restored))\n        } finally {\n            db.close(); context.deleteDatabase(name)\n        }\n    }\n    @Test fun transactionalBusinessOutboxRollbackAndParentUpdate() {")
+          replace('version.properties', 'versionName=1.0.0-rc.2\nversionCode=9902', 'versionName=1.0.0-rc.3\nversionCode=9903')
+          replace('functions/package.json', '"version": "1.0.0-rc.2"', '"version": "1.0.0-rc.3"')
+          print('RC3 legacy snapshot chunking and two additive Room tests applied')
+          PY
+          python3 ci/verify_release_inputs.py
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -161,15 +187,33 @@ jobs:
               print('Room schema OK:', p)
           PY
           bash ci/verify_apks.sh
+      - name: Enable KVM for isolated Room emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Execute real Android Room regression on staging (synthetic data only)
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          disk-size: 4096M
+          heap-size: 512M
+          script: cd "$SOURCE_ROOT" && ./gradlew connectedStagingAndroidTest -PtoybolaTestBuildType=staging -PtoybolaLegacySigning=true -PtoybolaOptimizeRelease=false -Pandroid.testInstrumentationRunnerArguments.class=uz.toybola.factory.core.local.LocalRoomIntegrationTest --no-daemon --no-parallel --max-workers=1 --stacktrace
       - name: Preserve reports even on failure
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rc2-android-control-reports
+          name: rc3-android-control-reports
           path: |
             ${{ env.SOURCE_ROOT }}/.ci-out/
             ${{ env.SOURCE_ROOT }}/app/build/reports/
             ${{ env.SOURCE_ROOT }}/app/build/test-results/
+            ${{ env.SOURCE_ROOT }}/app/build/outputs/androidTest-results/
+            ${{ env.SOURCE_ROOT }}/app/src/main/java/uz/toybola/factory/core/local/LocalDao.kt
+            ${{ env.SOURCE_ROOT }}/app/src/androidTest/java/uz/toybola/factory/core/local/LocalRoomIntegrationTest.kt
+            ${{ env.SOURCE_ROOT }}/version.properties
             ${{ env.SOURCE_ROOT }}/app/schemas/
             ${{ env.SOURCE_ROOT }}/gradlew
             ${{ env.SOURCE_ROOT }}/gradlew.bat
@@ -182,7 +226,7 @@ jobs:
       - name: Upload successful control APKs (NOT Production)
         uses: actions/upload-artifact@v4
         with:
-          name: ToyBola-RC2-CONTROL-NOT-PRODUCTION
+          name: ToyBola-RC3-CONTROL-NOT-PRODUCTION
           path: |
             ${{ env.SOURCE_ROOT }}/app/build/outputs/apk/debug/*.apk
             ${{ env.SOURCE_ROOT }}/app/build/outputs/apk/release/*.apk
